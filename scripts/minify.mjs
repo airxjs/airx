@@ -84,6 +84,32 @@ async function minify() {
   if (mapsRemoved > 0) {
     console.log(`🗑️  Removed ${mapsRemoved} source map files from output/`);
   }
+
+  let commentsRemoved = 0;
+  function removeSourceMapComments(dir) {
+    for (const entry of readdirSync(dir)) {
+      const fullPath = join(dir, entry);
+      const stat = statSync(fullPath);
+      if (stat.isDirectory()) {
+        removeSourceMapComments(fullPath);
+        continue;
+      }
+
+      if (!entry.endsWith('.js') && !entry.endsWith('.d.ts')) continue;
+
+      const content = readFileSync(fullPath, 'utf-8');
+      const nextContent = content.replace(/\r?\n?\/\/# sourceMappingURL=[^\r\n]*/g, '');
+      if (nextContent !== content) {
+        writeFileSync(fullPath, nextContent, 'utf-8');
+        commentsRemoved++;
+      }
+    }
+  }
+
+  removeSourceMapComments(outputDir);
+  if (commentsRemoved > 0) {
+    console.log(`🧹 Removed ${commentsRemoved} stale sourceMappingURL comments`);
+  }
 }
 
 minify().catch(console.error);

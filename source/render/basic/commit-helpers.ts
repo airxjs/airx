@@ -52,7 +52,7 @@ export function insertDomIntoParent(
 
   const parentDom = getParentDom(instance)
 
-  if (parentDom.nodeType === Node.TEXT_NODE || parentDom.nodeType === Node.COMMENT_NODE) {
+  if (parentDom.nodeType === 3 || parentDom.nodeType === 8) {
     throw new Error(
       `[airx] Invalid DOM hierarchy: cannot append ${getDebugElementName(instance)} to parent. `
       + 'A text/comment node cannot contain child nodes.'

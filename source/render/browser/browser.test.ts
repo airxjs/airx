@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render } from './browser.js'
 import { createElement } from '../../element/index.js'
 import { PluginContext, Plugin } from '../basic/plugins/index.js'
+import { onMounted } from '../basic/hooks/hooks.js'
 import { createState } from '../../signal'
 
 
@@ -254,6 +255,23 @@ describe('render/browser', () => {
   })
 
   describe('instance lifecycle', () => {
+    it('should trigger onMounted callbacks while mounting in the browser', () => {
+      const mountedHandler = vi.fn()
+
+      function TestComponent() {
+        onMounted(mountedHandler)
+        return () => createElement('div', {}, 'Mounted')
+      }
+
+      render(
+        new PluginContext(),
+        createElement(TestComponent, {}),
+        document.createElement('div')
+      )
+
+      expect(mountedHandler).toHaveBeenCalledTimes(1)
+    })
+
     it('should handle component with onMounted callback', () => {
       const mountedHandler = vi.fn()
       

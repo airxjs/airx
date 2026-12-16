@@ -8,10 +8,10 @@ interface CommitWalkerOptions<E extends AbstractElement, D> {
 
 export function createCommitWalker<E extends AbstractElement, D>(
   options: CommitWalkerOptions<E, D>
-): (rootInstance: Instance<E>, rootDom?: D) => void {
+): (rootInstance: Instance<E>, rootDom?: D, triggerMounted?: boolean) => void {
   const { commitInstanceDom, getNextSibling, getFirstChild } = options
 
-  return function commitWalk(rootInstance: Instance<E>, rootDom?: D) {
+  return function commitWalk(rootInstance: Instance<E>, rootDom?: D, triggerMounted = true) {
     type StackLayer = [Instance<E>, D | undefined] | (() => void)
     const stack: StackLayer[] = [[rootInstance, rootDom]]
 
@@ -25,8 +25,10 @@ export function createCommitWalker<E extends AbstractElement, D>(
       const [instance, node] = stackLayer
       commitInstanceDom(instance, node)
 
-      // 执行生命周期的 Mount
-      stack.push(() => instance.context.triggerMounted())
+      // SSR 只生成静态标记，Mount 生命周期必须留到客户端激活时执行
+      if (triggerMounted) {
+        stack.push(() => instance.context.triggerMounted())
+      }
 
       // 更新下一个兄弟节点
       if (instance.sibling != null) {

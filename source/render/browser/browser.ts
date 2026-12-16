@@ -12,7 +12,7 @@ import {
 import { createCommitWalker } from '../basic/commit-walker.js'
 import { removeDeletions, insertDomIntoParent } from '../basic/commit-helpers.js'
 
-class BrowserElement extends Element implements AbstractElement {}
+type BrowserElement = Element & AbstractElement
 
 interface RenderContext {
   rootInstance: Instance<BrowserElement>
