@@ -44,6 +44,8 @@
     "output/element",
     "output/render",
     "output/signal",
+    "output/symbol",
+    "output/types",
     "output/logger"
   ],
   "scripts": {
@@ -57,6 +59,7 @@
     "test": "vitest",
     "test:ui": "vitest --ui",
     "test:coverage": "vitest --coverage",
+    "verify:pack": "node scripts/verify-pack.mjs",
     "benchmark": "npm run build && node benchmark/bench-runner.mjs"
   },
   "dependencies": {
