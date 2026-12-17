@@ -19,7 +19,8 @@ const { State, Computed, subtle: { Watcher } } = Signal
 // Make Signal available globally
 globalThis.Signal = Signal
 
-const BASELINE_FILE = './benchmark-results.json'
+const BASELINE_FILE = './benchmark-results-baseline.json'
+const RESULTS_FILE = './benchmark-results.json'
 
 /**
  * Load previous baseline results for comparison
@@ -236,8 +237,8 @@ async function main() {
     console.warn('⚠️  Could not measure bundle size:', e.message)
   }
 
-  fs.writeFileSync(BASELINE_FILE, JSON.stringify(store.toJSON(), null, 2))
-  console.log(`\n📁 Results saved to ${BASELINE_FILE}`)
+  fs.writeFileSync(RESULTS_FILE, JSON.stringify(store.toJSON(), null, 2))
+  console.log(`\n📁 Results saved to ${RESULTS_FILE}`)
   console.log('\n✅ Benchmark suite completed successfully')
 }
 
