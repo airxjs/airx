@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   benchmark:
     runs-on: ubuntu-latest
@@ -14,8 +17,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # Fetch full history for baseline comparison
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -26,12 +27,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build project
-        run: npm run build
-
       - name: Run benchmarks
         run: npm run benchmark
-        id: benchmark
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v4
@@ -39,33 +36,15 @@ jobs:
           name: benchmark-results-${{ github.sha }}
           path: benchmark-results.json
           retention-days: 30
+          if-no-files-found: error
+          overwrite: true
 
-      - name: Compare with baseline (PR only)
-        if: github.event_name == 'pull_request'
-        run: |
-          # Try to find baseline from main branch
-          git fetch origin main:main
-          if [ -f main/benchmark-results.json ]; then
-            echo "📂 Found baseline from main branch"
-            node scripts/compare-benchmark.js
-          else
-            echo "⚠️ No baseline found in main branch, skipping comparison"
-          fi
+      - name: Compare with baseline
+        run: node scripts/compare-benchmark.js
         env:
-          BASELINE_FILE: ./main/benchmark-results.json
+          BASELINE_FILE: ./benchmark-results-baseline.json
           REGRESSION_THRESHOLD: 0.15
-        continue-on-error: true
-
-      - name: Update baseline on main (on push)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          echo "📝 Updating baseline on main branch"
-          cp benchmark-results.json benchmark-results-baseline.json
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add benchmark-results-baseline.json
-          git diff --cached --exit-code && echo "No baseline changes needed" || {
-            git commit -m "perf(benchmark): update performance baseline
-            Refs: automated"
-            git push
-          }
+          BUNDLE_SIZE_THRESHOLD: 0.05
+          # Shared runner timing varies between runs; keep it visible without
+          # making unrelated PRs flaky. Bundle size remains a blocking check.
+          ENFORCE_TIMING_REGRESSIONS: "false"

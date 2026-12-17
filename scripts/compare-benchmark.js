@@ -1,222 +1,302 @@
 /**
  * Benchmark Comparison Script
- * 
- * Compares current benchmark results with baseline.
- * Fails CI if performance regression exceeds threshold.
- * 
+ *
+ * Compares current benchmark results with the tracked baseline.
+ * Bundle size regressions are blocking. Timing regressions are blocking too
+ * unless ENFORCE_TIMING_REGRESSIONS is set to "false".
+ *
  * Usage: node scripts/compare-benchmark.js
  */
 
 import * as fs from 'fs'
 import * as path from 'path'
+import { pathToFileURL } from 'url'
 
-const BASELINE_FILE = './benchmark-results.json'
-const DEFAULT_THRESHOLD = 0.1 // 10% regression threshold
+const DEFAULT_RESULTS_FILE = './benchmark-results.json'
+const DEFAULT_BASELINE_FILE = './benchmark-results-baseline.json'
+export const DEFAULT_TIMING_THRESHOLD = 0.15
+export const DEFAULT_BUNDLE_SIZE_THRESHOLD = 0.05
 
 /**
- * Load benchmark results from JSON file
+ * Load benchmark results from a JSON file.
  */
-function loadResults(filepath) {
+export function loadResults(filepath) {
   try {
     if (fs.existsSync(filepath)) {
       return JSON.parse(fs.readFileSync(filepath, 'utf-8'))
     }
-  } catch (e) {
-    console.error(`Failed to load ${filepath}:`, e.message)
+  } catch (error) {
+    console.error(`Failed to load ${filepath}:`, error.message)
   }
   return null
 }
 
 /**
- * Calculate percentage change
+ * Calculate percentage change.
  */
-function calcChange(current, previous) {
-  if (!previous || previous === 0) return null
+export function calcChange(current, previous) {
+  if (!Number.isFinite(current) || !Number.isFinite(previous) || previous === 0) {
+    return null
+  }
   return ((current - previous) / previous) * 100
 }
 
 /**
- * Determine if regression is acceptable
- * For latency metrics: positive change = regression (slower)
- * For ops/sec metrics: negative change = regression (lower throughput)
- * For size metrics (bundle size): positive change = regression (larger)
+ * Determine whether a metric regressed and identify how it should be compared.
  */
-function checkRegression(metricName, current, previous, threshold) {
-  // Determine if this is a latency or throughput metric
-  const isLatency = metricName.includes('latency') || 
-                    metricName.includes('set/get') || 
-                    metricName.includes('update') ||
-                    metricName.includes('derivation')
-  
-  const isThroughput = metricName.includes('ops') || metricName.includes('throughput')
-  
-  // Bundle size uses 'size' field (bytes), lower is better
-  const isSize = metricName === 'Bundle Size' || current.size != null
-  
-  let change, isRegressed
-  
+export function checkRegression(metricName, current, previous, threshold) {
+  const isSize = metricName === 'Bundle Size' || current?.size != null || previous?.size != null
+
   if (isSize) {
-    // Larger bundle = regression
-    change = calcChange(current.size, previous.size)
-    isRegressed = change > threshold * 100
-  } else if (isLatency) {
-    // Higher latency = regression
-    change = calcChange(current.median, previous.median)
-    isRegressed = change > threshold * 100
-  } else if (isThroughput) {
-    // Lower ops/sec = regression
-    change = calcChange(current.opsPerSec, previous.opsPerSec)
-    isRegressed = change < -threshold * 100
-  } else {
-    // Default: compare median latency
-    change = calcChange(current.median, previous.median)
-    isRegressed = Math.abs(change) > threshold * 100
+    const change = calcChange(current?.size, previous?.size)
+    return {
+      metricType: 'size',
+      change,
+      isRegressed: change !== null && change > threshold * 100,
+      isImprovement: change !== null && change < -1,
+    }
   }
-  
-  return { change, isRegressed, isLatency, isThroughput, isSize }
+
+  if (Number.isFinite(current?.median) && Number.isFinite(previous?.median)) {
+    const change = calcChange(current.median, previous.median)
+    return {
+      metricType: 'latency',
+      change,
+      isRegressed: change !== null && change > threshold * 100,
+      isImprovement: change !== null && change < -1,
+    }
+  }
+
+  if (Number.isFinite(current?.opsPerSec) && Number.isFinite(previous?.opsPerSec)) {
+    const change = calcChange(current.opsPerSec, previous.opsPerSec)
+    return {
+      metricType: 'throughput',
+      change,
+      isRegressed: change !== null && change < -threshold * 100,
+      isImprovement: change !== null && change > 1,
+    }
+  }
+
+  return {
+    metricType: 'unknown',
+    change: null,
+    isRegressed: false,
+    isImprovement: false,
+  }
 }
 
-/**
- * Format change with indicator
- * For size metrics: negative change (smaller) = improvement, positive = regression
- */
-function formatChange(change, isRegressed, isSize) {
+function formatChange(change, isRegressed, isImprovement) {
   if (change === null) return 'N/A'
   const sign = change >= 0 ? '+' : ''
-  // For size: smaller is better, so inverted logic
-  const emoji = isSize
-    ? (isRegressed ? '🔴' : '✅')
-    : (isRegressed ? '🔴' : '✅')
-  return `${emoji} ${sign}${change.toFixed(2)}%`
+  const icon = isRegressed ? '🔴' : isImprovement ? '🟢' : '✅'
+  return `${icon} ${sign}${change.toFixed(2)}%`
+}
+
+function formatMetricValue(metric, metricType) {
+  if (metricType === 'size') {
+    return `${metric.sizeKB ?? `${metric.size} bytes`} (${metric.size} bytes)`
+  }
+  if (metricType === 'throughput') {
+    return `${metric.opsPerSec.toFixed(2)} ops/s`
+  }
+  return `${metric.median.toFixed(4)} ms (${metric.opsPerSec.toFixed(2)} ops/s)`
 }
 
 /**
- * Main comparison function
+ * Compare current results with a baseline.
  */
-function compareWithBaseline(currentResults, baseline, threshold = DEFAULT_THRESHOLD) {
+export function compareWithBaseline(
+  currentResults,
+  baseline,
+  {
+    timingThreshold = DEFAULT_TIMING_THRESHOLD,
+    bundleSizeThreshold = DEFAULT_BUNDLE_SIZE_THRESHOLD,
+  } = {},
+) {
   const regressions = []
   const improvements = []
   const noChange = []
-  
+  const newMetrics = []
+
   for (const [name, current] of Object.entries(currentResults)) {
     const previous = baseline[name]
-    
+
     if (!previous) {
       console.log(`\n⚠️  New metric: ${name} (no baseline)`)
+      newMetrics.push({ name, current })
       continue
     }
-    
-    const { change, isRegressed, isSize } = checkRegression(name, current, previous, threshold)
-    
-    if (change === null) {
+
+    const isSize = name === 'Bundle Size' || current?.size != null || previous?.size != null
+    const threshold = isSize ? bundleSizeThreshold : timingThreshold
+    const outcome = checkRegression(name, current, previous, threshold)
+
+    if (outcome.change === null) {
+      console.log(`\n⚠️  Incompatible baseline for ${name}`)
       noChange.push({ name, current, previous })
       continue
     }
-    
-    const status = formatChange(change, isRegressed, isSize)
-    
+
+    const status = formatChange(outcome.change, outcome.isRegressed, outcome.isImprovement)
+
     console.log(`\n📊 ${name}`)
-    if (isSize) {
-      console.log(`   Current:  ${current.sizeKB} (${current.size} bytes)`)
-      console.log(`   Baseline: ${previous.sizeKB} (${previous.size} bytes)`)
-    } else {
-      console.log(`   Current:  ${current.median.toFixed(4)} ms (${current.opsPerSec.toFixed(2)} ops/s)`)
-      console.log(`   Baseline: ${previous.median.toFixed(4)} ms (${previous.opsPerSec.toFixed(2)} ops/s)`)
-    }
+    console.log(`   Current:  ${formatMetricValue(current, outcome.metricType)}`)
+    console.log(`   Baseline: ${formatMetricValue(previous, outcome.metricType)}`)
     console.log(`   Change:   ${status}`)
-    
-    if (isRegressed) {
-      regressions.push({ name, change, current, previous, threshold })
-    } else if (change !== null && Math.abs(change) < 1) {
-      // Small improvement (less than 1%) - not significant
-      noChange.push({ name, change })
+
+    const entry = {
+      name,
+      change: outcome.change,
+      metricType: outcome.metricType,
+      threshold,
+      current,
+      previous,
+    }
+
+    if (outcome.isRegressed) {
+      regressions.push(entry)
+    } else if (outcome.isImprovement) {
+      improvements.push(entry)
     } else {
-      improvements.push({ name, change })
+      noChange.push(entry)
     }
   }
-  
-  return { regressions, improvements, noChange }
+
+  return { regressions, improvements, noChange, newMetrics }
 }
 
 /**
- * Print summary report
+ * Bundle size regressions always block. Timing regressions only block when
+ * explicitly enforced.
  */
-function printSummary(results, threshold) {
-  const { regressions, improvements, noChange } = results
-  
+export function getBlockingRegressions(regressions, enforceTimingRegressions) {
+  return regressions.filter(
+    (regression) => regression.metricType === 'size' || enforceTimingRegressions,
+  )
+}
+
+/**
+ * Print a comparison summary and return whether the comparison passed.
+ */
+export function printSummary(
+  results,
+  {
+    timingThreshold = DEFAULT_TIMING_THRESHOLD,
+    bundleSizeThreshold = DEFAULT_BUNDLE_SIZE_THRESHOLD,
+    enforceTimingRegressions = true,
+  } = {},
+) {
+  const { regressions, improvements, noChange, newMetrics = [] } = results
+  const blockingRegressions = getBlockingRegressions(regressions, enforceTimingRegressions)
+  const reportedOnlyRegressions = regressions.filter(
+    (regression) => !blockingRegressions.includes(regression),
+  )
+
   console.log('\n' + '='.repeat(60))
   console.log('📋 Benchmark Regression Summary')
   console.log('='.repeat(60))
-  console.log(`Threshold: ${(threshold * 100).toFixed(0)}%`)
+  console.log(`Timing threshold: ${(timingThreshold * 100).toFixed(0)}%`)
+  console.log(`Bundle size threshold: ${(bundleSizeThreshold * 100).toFixed(0)}%`)
   console.log('')
-  
-  if (regressions.length > 0) {
-    console.log('🔴 REGRESSIONS DETECTED:')
-    for (const r of regressions) {
-      console.log(`   - ${r.name}: ${r.change?.toFixed(2)}% (threshold: ${(r.threshold * 100).toFixed(0)}%)`)
+
+  if (blockingRegressions.length > 0) {
+    console.log('🔴 BLOCKING REGRESSIONS:')
+    for (const regression of blockingRegressions) {
+      console.log(
+        `   - ${regression.name}: ${regression.change.toFixed(2)}% ` +
+        `(threshold: ${(regression.threshold * 100).toFixed(0)}%)`,
+      )
     }
     console.log('')
   }
-  
+
+  if (reportedOnlyRegressions.length > 0) {
+    console.log('🟠 TIMING REGRESSIONS (reported only):')
+    for (const regression of reportedOnlyRegressions) {
+      console.log(
+        `   - ${regression.name}: ${regression.change.toFixed(2)}% ` +
+        `(threshold: ${(regression.threshold * 100).toFixed(0)}%)`,
+      )
+    }
+    console.log('')
+  }
+
   if (improvements.length > 0) {
     console.log('🟢 Improvements:')
-    for (const i of improvements) {
-      console.log(`   - ${i.name}: ${i.change?.toFixed(2)}%`)
+    for (const improvement of improvements) {
+      console.log(`   - ${improvement.name}: ${improvement.change.toFixed(2)}%`)
     }
     console.log('')
   }
-  
+
   console.log(`Total metrics checked: ${regressions.length + improvements.length + noChange.length}`)
-  console.log(`Regressions: ${regressions.length}`)
+  console.log(`Blocking regressions: ${blockingRegressions.length}`)
+  console.log(`Reported-only regressions: ${reportedOnlyRegressions.length}`)
   console.log(`Improvements: ${improvements.length}`)
   console.log(`No significant change: ${noChange.length}`)
-  
-  return regressions.length === 0
+  if (newMetrics.length > 0) {
+    console.log(`New metrics: ${newMetrics.length}`)
+  }
+
+  return blockingRegressions.length === 0
+}
+
+function resolveThreshold(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback
+  const parsed = Number.parseFloat(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
 }
 
 /**
- * Main entry point
+ * Run the file-based comparison used by the CLI and CI.
  */
-function main() {
+export function runComparison({
+  resultsPath = process.env.BENCHMARK_RESULTS_FILE || DEFAULT_RESULTS_FILE,
+  baselinePath = process.env.BASELINE_FILE || DEFAULT_BASELINE_FILE,
+  timingThreshold = resolveThreshold(process.env.REGRESSION_THRESHOLD, DEFAULT_TIMING_THRESHOLD),
+  bundleSizeThreshold = resolveThreshold(
+    process.env.BUNDLE_SIZE_THRESHOLD,
+    DEFAULT_BUNDLE_SIZE_THRESHOLD,
+  ),
+  enforceTimingRegressions =
+    process.env.ENFORCE_TIMING_REGRESSIONS?.toLowerCase() !== 'false',
+} = {}) {
   console.log('🔍 Airx Performance Regression Check')
   console.log('='.repeat(60))
-  
-  // Load current results and baseline
-  const current = loadResults(BASELINE_FILE)
+
+  const current = loadResults(resultsPath)
   if (!current) {
     console.error('\n❌ No benchmark results found. Run `npm run benchmark` first.')
-    process.exit(1)
+    return { exitCode: 1, passed: false }
   }
-  
-  // Check for CI_PULL_BASE_REF or use baseline file directly
-  const baselinePath = process.env.BASELINE_FILE || 
-                       path.join(process.cwd(), 'benchmark-results-baseline.json')
+
   const baseline = loadResults(baselinePath)
-  
   if (!baseline) {
-    console.log('\n⚠️  No baseline found. This appears to be the first run.')
-    console.log('   CI will use current results as baseline for future comparisons.')
-    console.log('\n✅ No regressions to report (baseline comparison skipped)')
-    process.exit(0)
+    console.log('\n⚠️  No baseline found. Baseline comparison skipped.')
+    return { exitCode: 0, passed: true }
   }
-  
-  // Get threshold from environment or use default
-  const threshold = parseFloat(process.env.REGRESSION_THRESHOLD) || DEFAULT_THRESHOLD
-  
-  // Compare
-  const results = compareWithBaseline(current, baseline, threshold)
-  
-  // Print summary and determine exit code
-  const passed = printSummary(results, threshold)
-  
+
+  const results = compareWithBaseline(current, baseline, {
+    timingThreshold,
+    bundleSizeThreshold,
+  })
+  const passed = printSummary(results, {
+    timingThreshold,
+    bundleSizeThreshold,
+    enforceTimingRegressions,
+  })
+
   if (passed) {
-    console.log('\n✅ All metrics within acceptable threshold')
-    process.exit(0)
+    console.log('\n✅ Benchmark checks passed')
   } else {
-    console.log('\n❌ Performance regression detected!')
-    console.log('   Please investigate the regressions before merging.')
-    process.exit(1)
+    console.log('\n❌ Blocking benchmark regression detected!')
   }
+
+  return { exitCode: passed ? 0 : 1, passed, results }
 }
 
-main()
+const entryPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : ''
+if (entryPath === import.meta.url) {
+  const { exitCode } = runComparison()
+  process.exitCode = exitCode
+}
