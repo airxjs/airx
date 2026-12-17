@@ -10,10 +10,12 @@ vi.mock('../render', () => ({
     // Simulate async server rendering
     setTimeout(() => callback('<div>Server rendered content</div>'), 0)
   }),
-  PluginContext: vi.fn().mockImplementation(() => ({
+  PluginContext: vi.fn(function () {
+    return {
     plugins: [],
     registerPlugin: vi.fn()
-  }))
+    }
+  })
 }))
 
 describe('App Module', () => {
