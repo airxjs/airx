@@ -30,6 +30,9 @@ export function validateReleaseMetadata({
   sha,
   releaseEventTag = '',
   tagSha = null,
+  existingTagRefSha = null,
+  npmPublished = false,
+  releaseExists = false,
 }) {
   const parsed = parseReleaseVersion(packageVersion)
 
@@ -55,13 +58,30 @@ export function validateReleaseMetadata({
     throw new Error(`Unsupported release event '${eventName}'`)
   }
 
-  if (tagSha !== null && tagSha !== sha) {
-    throw new Error(`Tag '${parsed.tag}' points to ${tagSha}, expected ${sha}`)
+  let tagAction = 'none'
+  if (tagSha === null) {
+    tagAction = 'create'
+  } else if (tagSha !== sha) {
+    if (npmPublished || releaseExists) {
+      const reason = npmPublished
+        ? 'npm already has this version'
+        : 'a GitHub Release already exists'
+      throw new Error(
+        `Tag '${parsed.tag}' points to ${tagSha}, expected ${sha}; ` +
+        `cannot move it because ${reason}`,
+      )
+    }
+    if (eventName === 'release') {
+      throw new Error(`Release tag '${parsed.tag}' points to ${tagSha}, expected ${sha}`)
+    }
+    tagAction = 'move'
   }
 
   return {
     packageName,
     packageFile: `${packageName}-${packageVersion}.tgz`,
+    tagAction,
+    existingTagRefSha: tagSha === null ? '' : (existingTagRefSha ?? tagSha),
     ...parsed,
   }
 }
@@ -74,19 +94,91 @@ export function formatGithubOutputs(metadata) {
     `dist_tag=${metadata.distTag}`,
     `prerelease=${!metadata.numeric}`,
     `package_file=${metadata.packageFile}`,
+    `tag_action=${metadata.tagAction}`,
+    `existing_tag_ref_sha=${metadata.existingTagRefSha}`,
     '',
   ].join('\n')
 }
 
-function resolveTagCommit(tag, cwd) {
+function commandOutput(error) {
+  return [error.stdout, error.stderr]
+    .filter(Boolean)
+    .map((part) => String(part))
+    .join('\n')
+}
+
+function execNpm(args, cwd) {
+  const options = {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }
+
+  if (process.platform === 'win32') {
+    return execFileSync(
+      process.env.ComSpec || 'cmd.exe',
+      ['/d', '/s', '/c', 'npm', ...args],
+      options,
+    )
+  }
+
+  return execFileSync('npm', args, options)
+}
+
+function queryNpmPublished(packageName, version, cwd) {
   try {
-    return execFileSync('git', ['rev-parse', `refs/tags/${tag}^{commit}`], {
+    const output = execNpm(
+      ['view', `${packageName}@${version}`, 'version', '--json'],
+      cwd,
+    ).trim()
+    return JSON.parse(output) === version
+  } catch (error) {
+    const output = commandOutput(error)
+    if (output.includes('E404') || output.includes('404 No match found')) {
+      return false
+    }
+    throw new Error(`Failed to check npm for ${packageName}@${version}: ${output.trim()}`)
+  }
+}
+
+function queryGithubReleaseExists(tag, cwd) {
+  const env = { ...process.env }
+  if (!env.GH_TOKEN && env.GITHUB_TOKEN) {
+    env.GH_TOKEN = env.GITHUB_TOKEN
+  }
+
+  try {
+    execFileSync('gh', ['release', 'view', tag, '--json', 'tagName'], {
+      cwd,
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    return true
+  } catch (error) {
+    const output = commandOutput(error)
+    if (/release not found/i.test(output)) {
+      return false
+    }
+    throw new Error(`Failed to check GitHub Release '${tag}': ${output.trim()}`)
+  }
+}
+
+function resolveTagState(tag, cwd) {
+  try {
+    const refSha = execFileSync('git', ['rev-parse', `refs/tags/${tag}`], {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim()
+    const tagSha = execFileSync('git', ['rev-parse', `refs/tags/${tag}^{commit}`], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    return { refSha, tagSha }
   } catch {
-    return null
+    return { refSha: null, tagSha: null }
   }
 }
 
@@ -96,6 +188,7 @@ function main() {
   const eventName = process.env.GITHUB_EVENT_NAME
   const packageVersion = pkg.version
   const tag = parseReleaseVersion(packageVersion).tag
+  const tagState = resolveTagState(tag, cwd)
 
   const metadata = validateReleaseMetadata({
     packageName: pkg.name,
@@ -105,7 +198,10 @@ function main() {
     ref: process.env.GITHUB_REF,
     sha: process.env.GITHUB_SHA,
     releaseEventTag: process.env.RELEASE_EVENT_TAG,
-    tagSha: resolveTagCommit(tag, cwd),
+    tagSha: tagState.tagSha,
+    existingTagRefSha: tagState.refSha,
+    npmPublished: queryNpmPublished(pkg.name, packageVersion, cwd),
+    releaseExists: queryGithubReleaseExists(tag, cwd),
   })
 
   const outputs = formatGithubOutputs(metadata)
@@ -117,7 +213,7 @@ function main() {
 
   console.log(
     `Preparing ${metadata.tag} (${metadata.packageName}@${metadata.version}, ` +
-    `npm dist-tag: ${metadata.distTag})`,
+    `npm dist-tag: ${metadata.distTag}, tag action: ${metadata.tagAction})`,
   )
 }
 

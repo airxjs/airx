@@ -11,18 +11,26 @@ on:
     types: [published]
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: publish-release
   cancel-in-progress: false
 
 jobs:
-  publish:
+  validate:
+    name: Validate release
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
+    timeout-minutes: 5
+    outputs:
+      package_name: ${{ steps.metadata.outputs.package_name }}
+      version: ${{ steps.metadata.outputs.version }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      dist_tag: ${{ steps.metadata.outputs.dist_tag }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
+      package_file: ${{ steps.metadata.outputs.package_file }}
+      tag_action: ${{ steps.metadata.outputs.tag_action }}
+      existing_tag_ref_sha: ${{ steps.metadata.outputs.existing_tag_ref_sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -33,15 +41,29 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          registry-url: https://registry.npmjs.org
 
       - name: Validate release metadata
-        id: release
+        id: metadata
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
           RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
         run: node scripts/release-metadata.mjs
+
+  verify:
+    name: Verify package
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -64,38 +86,137 @@ jobs:
       - name: Pack npm tarball
         shell: bash
         env:
-          PACKAGE_FILE: ${{ steps.release.outputs.package_file }}
+          PACKAGE_FILE: ${{ needs.validate.outputs.package_file }}
         run: |
           npm pack --ignore-scripts
           test -f "$PACKAGE_FILE"
 
-      - name: Publish package to npm
-        id: npm-publish
+      - name: Upload npm tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ needs.validate.outputs.package_file }}
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  tag:
+    name: Prepare tag
+    needs: [validate, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure release tag points to this commit
         shell: bash
         env:
-          PACKAGE_NAME: ${{ steps.release.outputs.package_name }}
-          VERSION: ${{ steps.release.outputs.version }}
-          DIST_TAG: ${{ steps.release.outputs.dist_tag }}
-          PACKAGE_FILE: ${{ steps.release.outputs.package_file }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          TAG_ACTION: ${{ needs.validate.outputs.tag_action }}
+          EXISTING_TAG_REF_SHA: ${{ needs.validate.outputs.existing_tag_ref_sha }}
+        run: |
+          if [[ "$TAG_ACTION" == "none" ]]; then
+            echo "Tag $TAG already points to $GITHUB_SHA"
+            exit 0
+          fi
+
+          if [[ "$TAG_ACTION" != "create" && "$TAG_ACTION" != "move" ]]; then
+            echo "::error::Unsupported tag action '$TAG_ACTION'"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -f -a "$TAG" -m "$TAG" "$GITHUB_SHA"
+
+          if [[ "$TAG_ACTION" == "create" ]]; then
+            git push origin "refs/tags/$TAG:refs/tags/$TAG"
+          else
+            if [[ -z "$EXISTING_TAG_REF_SHA" ]]; then
+              echo "::error::Existing tag ref SHA is required to move $TAG safely"
+              exit 1
+            fi
+            echo "Moving unpublished tag $TAG from $EXISTING_TAG_REF_SHA to $GITHUB_SHA"
+            git push \
+              --force-with-lease="refs/tags/$TAG:$EXISTING_TAG_REF_SHA" \
+              origin "refs/tags/$TAG:refs/tags/$TAG"
+          fi
+
+  publish_npm:
+    name: Publish npm
+    needs: [validate, verify, tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: .
+
+      - name: Publish package to npm
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ needs.validate.outputs.package_name }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          DIST_TAG: ${{ needs.validate.outputs.dist_tag }}
+          PACKAGE_FILE: ${{ needs.validate.outputs.package_file }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm config delete always-auth >/dev/null 2>&1 || true
 
           if npm view "${PACKAGE_NAME}@${VERSION}" version >/dev/null 2>&1; then
             echo "::notice::${PACKAGE_NAME}@${VERSION} is already published; skipping npm publish"
-            echo "published=false" >> "$GITHUB_OUTPUT"
           else
-            npm publish "$PACKAGE_FILE" --tag "$DIST_TAG" --access public
-            echo "published=true" >> "$GITHUB_OUTPUT"
+            npm publish "$PACKAGE_FILE" \
+              --tag "$DIST_TAG" \
+              --access public \
+              --provenance
           fi
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: [validate, publish_npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: .
 
       - name: Publish GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag }}
-          PACKAGE_FILE: ${{ steps.release.outputs.package_file }}
-          IS_PRERELEASE: ${{ steps.release.outputs.prerelease }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PACKAGE_FILE: ${{ needs.validate.outputs.package_file }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$PACKAGE_FILE" --clobber

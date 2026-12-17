@@ -15,6 +15,9 @@ const dispatchOptions = {
   ref: 'refs/heads/main',
   sha: 'abc123',
   tagSha: null,
+  existingTagRefSha: null,
+  npmPublished: false,
+  releaseExists: false,
 }
 
 describe('parseReleaseVersion', () => {
@@ -51,6 +54,8 @@ describe('validateReleaseMetadata', () => {
       tag: 'v0.10.0',
       distTag: 'latest',
       numeric: true,
+      tagAction: 'create',
+      existingTagRefSha: '',
     })
   })
 
@@ -64,6 +69,8 @@ describe('validateReleaseMetadata', () => {
         sha: 'abc123',
         releaseEventTag: 'v0.10.0',
         tagSha: 'abc123',
+        existingTagRefSha: 'abc123',
+        releaseExists: true,
       }).tag,
     ).toBe('v0.10.0')
   })
@@ -94,16 +101,52 @@ describe('validateReleaseMetadata', () => {
     ).toThrow("does not match package.json tag 'v0.10.0'")
   })
 
-  it('rejects an existing tag that points to a different commit', () => {
+  it('moves an unpublished tag that points to a different commit', () => {
+    expect(
+      validateReleaseMetadata({
+        ...dispatchOptions,
+        tagSha: 'different',
+        existingTagRefSha: 'tag-object',
+      }),
+    ).toMatchObject({
+      tag: 'v0.10.0',
+      tagAction: 'move',
+      existingTagRefSha: 'tag-object',
+    })
+  })
+
+  it('rejects moving a tag when npm already has the version', () => {
     expect(() =>
-      validateReleaseMetadata({ ...dispatchOptions, tagSha: 'different' }),
-    ).toThrow("Tag 'v0.10.0' points to different, expected abc123")
+      validateReleaseMetadata({
+        ...dispatchOptions,
+        tagSha: 'different',
+        npmPublished: true,
+      }),
+    ).toThrow('cannot move it because npm already has this version')
+  })
+
+  it('rejects moving a tag when a GitHub Release already exists', () => {
+    expect(() =>
+      validateReleaseMetadata({
+        ...dispatchOptions,
+        tagSha: 'different',
+        releaseExists: true,
+      }),
+    ).toThrow('cannot move it because a GitHub Release already exists')
   })
 
   it('accepts an existing tag that points to the release commit', () => {
     expect(
-      validateReleaseMetadata({ ...dispatchOptions, tagSha: 'abc123' }).tag,
-    ).toBe('v0.10.0')
+      validateReleaseMetadata({
+        ...dispatchOptions,
+        tagSha: 'abc123',
+        existingTagRefSha: 'tag-object',
+      }),
+    ).toMatchObject({
+      tag: 'v0.10.0',
+      tagAction: 'none',
+      existingTagRefSha: 'tag-object',
+    })
   })
 })
 
@@ -123,6 +166,8 @@ describe('formatGithubOutputs', () => {
         'dist_tag=beta',
         'prerelease=true',
         'package_file=airx-0.11.0-beta.2.tgz',
+        'tag_action=create',
+        'existing_tag_ref_sha=',
         '',
       ].join('\n'),
     )
