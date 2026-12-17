@@ -29,6 +29,35 @@ function camelToKebab(str: string): string {
   })
 }
 
+function escapeHTML(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function sanitizeComment(value: string): string {
+  return value.replace(/--/g, '- -')
+}
+
+const VOID_ELEMENTS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+])
+
 class ServerElement implements AbstractElement {
   static createTextNode(content: string) {
     const dom = new ServerElement('#text')
@@ -46,7 +75,10 @@ class ServerElement implements AbstractElement {
     return new ServerElement(tag)
   }
 
+  readonly nodeType: number
+
   constructor(public nodeName: string) {
+    this.nodeType = nodeName === '#text' ? 3 : nodeName === '#comment' ? 8 : 1
     this.style = {}
     this.content = ''
     this.children = []
@@ -54,48 +86,42 @@ class ServerElement implements AbstractElement {
     this.attributes = new Map()
   }
 
+  firstChild?: ServerElement
+  nextSibling?: ServerElement
+  parentNode?: ServerElement
 
-  readonly firstChild?: ServerElement
-  readonly nextSibling?: ServerElement
-  readonly parentNode?: ServerElement
-
-  readonly className: string
-  readonly style: CSSProperties
+  className: string
+  style: CSSProperties | string
   private content: string
   private children: ServerElement[]
   private attributes: Map<string, string>
+  private rawHTML: string | null = null
 
   removeChild(dom: ServerElement) {
     /* eslint-disable @typescript-eslint/ban-ts-comment */
     const index = this.children.findIndex(v => v === dom)
-    if (index != -1) this.children.splice(index, 1)
-    // @ts-ignore
-    this.firstChild = undefined
-    // @ts-ignore
-    this.nextSibling = undefined
-    // @ts-ignore
-    this.parentNode = undefined
+    if (index != -1) {
+      this.children.splice(index, 1)
+      if (index > 0) this.children[index - 1].nextSibling = this.children[index]
+    }
+    this.firstChild = this.children[0]
+    dom.parentNode = undefined
+    dom.nextSibling = undefined
     /* eslint-enable @typescript-eslint/ban-ts-comment */
   }
 
   appendChild(dom: ServerElement) {
-    /* eslint-disable @typescript-eslint/ban-ts-comment */
-    // @ts-ignore
     dom.parentNode = this
 
     if (this.children.length > 0) {
-      // @ts-ignore
       this.children[this.children.length - 1].nextSibling = dom
     }
 
-    // @ts-ignore
     this.firstChild = this.children[0]
     this.children.push(dom)
-    /* eslint-enable @typescript-eslint/ban-ts-comment */
   }
 
   insertBefore(dom: ServerElement, refNode: ServerElement | null) {
-    /* eslint-disable @typescript-eslint/ban-ts-comment */
     if (refNode === null) {
       return this.appendChild(dom)
     }
@@ -103,52 +129,82 @@ class ServerElement implements AbstractElement {
     if (refIndex === -1) {
       return this.appendChild(dom)
     }
-    // @ts-ignore
     dom.parentNode = this
-    // Update nextSibling of previous sibling
     if (refIndex > 0) {
-      // @ts-ignore
       this.children[refIndex - 1].nextSibling = dom
     } else {
-      // @ts-ignore
       this.firstChild = dom
     }
-    // Set nextSibling of new node to refNode
-    // @ts-ignore
     dom.nextSibling = refNode
     this.children.splice(refIndex, 0, dom)
-    /* eslint-enable @typescript-eslint/ban-ts-comment */
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   setAttribute(name: string, value: any) {
-    if (value === '') return this.attributes.delete(name)
-    /* eslint-disable @typescript-eslint/ban-ts-comment */
-    // @ts-ignore
-    if (name === 'class') return this.className = value
-    // @ts-ignore
-    if (name === 'style') return this.style = value
-    /* eslint-enable @typescript-eslint/ban-ts-comment */
-    this.attributes.set(name, value)
+    if (value === false || value == null) {
+      this.attributes.delete(name)
+      return
+    }
+    if (value === true) {
+      this.attributes.set(name, '')
+      return
+    }
+    if (value === '') {
+      this.attributes.delete(name)
+      return
+    }
+    if (name === 'class') return this.className = String(value)
+    if (name === 'style') return this.style = value as CSSProperties | string
+    this.attributes.set(name, String(value))
   }
 
   removeAttribute(name: string) {
     this.attributes.delete(name)
+    if (name === 'class') {
+      this.className = ''
+    }
+    if (name === 'style') {
+      this.style = {}
+    }
+  }
+
+  setTextContent(content: string) {
+    this.content = content
+  }
+
+  setInnerHTML(content: string | null) {
+    this.rawHTML = content
+  }
+
+  toChildrenString(): string {
+    return this.children.map(child => child.toString()).join('')
   }
 
   toString(): string {
-    if (this.nodeName === '#text') return this.content
-    if (this.nodeName === '#comment') return this.content
+    if (this.nodeName === '#text') return escapeHTML(this.content)
+    if (this.nodeName === '#comment') return `<!--${sanitizeComment(this.content)}-->`
 
-    const styleString = Object.entries(this.style)
-      .map(([key, value]) => `${camelToKebab(key)}:${value}`)
-      .join(';')
+    const styleString = typeof this.style === 'string'
+      ? this.style
+      : Object.entries(this.style)
+        .map(([key, value]) => `${camelToKebab(key)}:${value == null ? '' : String(value)}`)
+        .join(';')
 
     const attributes = [...this.attributes.entries()]
     if (styleString.length > 0) attributes.push(['style', styleString])
     if (this.className.length > 0) attributes.push(['class', this.className])
-    const attributesString = attributes.map(([name, value]) => ` ${name}="${value}"`).join('')
-    return `<${this.nodeName}${attributesString}>${this.children.map(child => child.toString()).join('')}</${this.nodeName}>`
+    const attributesString = attributes
+      .map(([name, value]) => value === '' ? ` ${name}` : ` ${name}="${escapeHTML(value)}"`)
+      .join('')
+    const normalizedTagName = this.nodeName.toLowerCase()
+    const isVoidElement = VOID_ELEMENTS.has(normalizedTagName)
+    const content = this.rawHTML ?? (isVoidElement ? '' : this.toChildrenString())
+
+    if (isVoidElement) {
+      return `<${this.nodeName}${attributesString}>`
+    }
+
+    return `<${this.nodeName}${attributesString}>${content}</${this.nodeName}>`
   }
 }
 
@@ -197,10 +253,7 @@ export function render(pluginContext: PluginContext, element: AirxElement, onCom
     function updateDomProperties(dom: ServerElement, nextProps: PropsType, prevProps: PropsType = {}) {
       // https://developer.mozilla.org/zh-CN/docs/Web/API/Node
       if (dom.nodeName === '#text' || dom.nodeName === '#comment') {
-        const textNode = dom as unknown as Text | Comment
-        if (textNode.nodeValue !== nextProps.textContent) {
-          textNode.nodeValue = String(nextProps.textContent)
-        }
+        dom.setTextContent(String(nextProps.textContent ?? ''))
         return
       }
 
@@ -209,42 +262,40 @@ export function render(pluginContext: PluginContext, element: AirxElement, onCom
 
       // remove old style
       const oldStyle = prevProps?.style
-      if (typeof oldStyle === 'object' && oldStyle != null) {
-        Object.keys(oldStyle).forEach(key => {
-          /* eslint-disable @typescript-eslint/no-explicit-any */
-          delete dom.style[key as any]
-          /* eslint-enable @typescript-eslint/no-explicit-any */
-        })
+      if (oldStyle != null && !('style' in nextProps)) {
+        dom.style = {}
       }
 
       // add new style
       const newStyle = nextProps?.style
-      if (typeof newStyle === 'object' && newStyle != null) {
-        Object.keys(newStyle).forEach((key: unknown) => {
-          /* eslint-disable @typescript-eslint/no-explicit-any */
-          const value = (newStyle as any)?.[key as any]
-          dom.style[key as any] = value == null ? '' : value
-          /* eslint-enable @typescript-eslint/no-explicit-any */
-        })
+      if (newStyle != null) {
+        dom.style = newStyle as CSSProperties | string
       }
 
-      if (dom.className !== nextProps?.class) {
-        if (!nextProps?.class) {
-          dom.removeAttribute('class')
-        } else if (typeof nextProps?.class === 'string') {
-          dom.setAttribute('class', nextProps?.class)
-        }
+      const nextClassName = nextProps?.class
+      if (!nextClassName) {
+        dom.className = ''
+      } else if (typeof nextClassName === 'string') {
+        dom.className = nextClassName
+      }
+
+      if ('innerHTML' in nextProps) {
+        dom.setInnerHTML(nextProps.innerHTML == null || nextProps.innerHTML === false
+          ? ''
+          : String(nextProps.innerHTML))
+      } else if ('innerHTML' in prevProps) {
+        dom.setInnerHTML(null)
       }
 
       // Remove old properties
       Object.keys(prevProps)
-        .filter(isProperty)
+        .filter(key => isProperty(key) && key !== 'innerHTML')
         .filter(isGone(prevProps, nextProps))
         .forEach(name => dom.removeAttribute(name))
 
       // Set new or changed properties
       Object.keys(nextProps)
-        .filter(isProperty)
+        .filter(key => isProperty(key) && key !== 'innerHTML')
         .filter(isNew(prevProps, nextProps))
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         .forEach(name => dom.setAttribute(name, nextProps[name] as any))
@@ -293,26 +344,29 @@ export function render(pluginContext: PluginContext, element: AirxElement, onCom
       getFirstChild: (instance, node) => instance.domRef?.firstChild ?? node,
     })
 
-    commitWalk(rootInstance, rootNode)
+    commitWalk(rootInstance, rootNode, false)
   }
 
-  while (context.nextUnitOfWork) {
-    context.nextUnitOfWork = performUnitOfWork<ServerElement>(
-      pluginContext,
-      context.nextUnitOfWork
+  try {
+    while (context.nextUnitOfWork) {
+      context.nextUnitOfWork = performUnitOfWork<ServerElement>(
+        pluginContext,
+        context.nextUnitOfWork
+      )
+    }
+
+    commitDom(
+      context.rootInstance.child,
+      context.rootInstance.domRef?.firstChild || undefined
     )
+
+    const html = context.rootInstance.domRef?.toChildrenString() || ''
+    const snapshot = generateStateSnapshot()
+    const htmlWithState = injectStateSnapshotIntoHTML(html, snapshot)
+    onComplete(htmlWithState)
+  } finally {
+    clearSSRSignals()
   }
-
-  commitDom(
-    context.rootInstance.child,
-    context.rootInstance.domRef?.firstChild || undefined
-  )
-
-  const html = context.rootInstance.domRef?.toString() || ''
-  const snapshot = generateStateSnapshot()
-  const htmlWithState = injectStateSnapshotIntoHTML(html, snapshot)
-  clearSSRSignals()
-  onComplete(htmlWithState)
 }
 
 /**
